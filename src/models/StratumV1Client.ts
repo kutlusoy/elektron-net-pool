@@ -29,7 +29,7 @@ import { SuggestDifficulty } from './stratum-messages/SuggestDifficultyMessage';
 import { StratumV1ClientStatistics } from './StratumV1ClientStatistics';
 import { ExternalSharesService } from '../services/external-shares.service';
 import { PoolRegistryService } from '../services/pool-registry.service';
-import { elektronMainnet, elektronRegtest } from '../utils/elektron-network';
+import { elektronMainnet, elektronRegtest, elektronTestnet } from '../utils/elektron-network';
 
 const TRUE_DIFF_ONE = 2.695953529101131e67;
 const BLOCKED_USER_AGENT_LOG_INTERVAL_MS = 60 * 1000;
@@ -630,6 +630,8 @@ export class StratumV1Client {
 
         if (networkConfig === 'mainnet') {
             network = elektronMainnet;
+        } else if (networkConfig === 'testnet') {
+            network = elektronTestnet;
         } else if (networkConfig === 'regtest') {
             network = elektronRegtest;
         } else if (networkConfig === 'bitcoin-mainnet') {
