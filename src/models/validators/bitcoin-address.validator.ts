@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import * as bitcoinjs from 'bitcoinjs-lib';
 import { registerDecorator, ValidationOptions, ValidatorConstraint, ValidatorConstraintInterface } from 'class-validator';
 
-import { elektronMainnet, elektronRegtest } from '../../utils/elektron-network';
+import { elektronMainnet, elektronRegtest, elektronTestnet } from '../../utils/elektron-network';
 
 
 @ValidatorConstraint({ name: 'bitcoinAddress', async: false })
@@ -20,6 +20,8 @@ export class BitcoinAddressValidator implements ValidatorConstraintInterface {
 
         if (networkConfig === 'mainnet') {
             network = elektronMainnet;
+        } else if (networkConfig === 'testnet') {
+            network = elektronTestnet;
         } else if (networkConfig === 'regtest') {
             network = elektronRegtest;
         } else if (networkConfig === 'bitcoin-mainnet') {
