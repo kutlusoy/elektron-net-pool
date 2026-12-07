@@ -4,7 +4,8 @@ import * as merkle from 'merkle-lib';
 import * as merkleProof from 'merkle-lib/proof';
 
 import { MiningJob } from '../models/MiningJob';
-import { BitcoinRpcService } from './bitcoin-rpc.service';
+import { IBlockTemplate } from '../models/bitcoin-rpc/IBlockTemplate';
+import { BatchBusyError, BatchUnavailableError, BitcoinRpcService } from './bitcoin-rpc.service';
 
 export interface IJobTemplate {
 
@@ -25,6 +26,13 @@ export interface IJobTemplate {
     };
 }
 
+interface DecodedParts {
+    transactions: bitcoinjs.Transaction[];
+    merkleRoot: Buffer;
+    merkle_branch: string[];
+    witnessCommit: Buffer;
+}
+
 @Injectable()
 export class StratumV1JobsService {
 
@@ -39,18 +47,154 @@ export class StratumV1JobsService {
     // Used by clients to decide whether to clear active jobs when a new template
     // arrives at a higher height.
     private lastTemplateHeightByAddress: { [address: string]: number } = {};
+    private latestTemplateHeight = -1;
+
+    // One template per coinbase address is shared by all miners with that address within
+    // TEMPLATE_SHARE_MS, and by all that ask while a fetch is in flight.
+    private sharedTemplates: { [address: string]: { fetchedAt: number; promise: Promise<IJobTemplate> } } = {};
+    private readonly shareMs: number = Math.max(0, parseInt(process.env.TEMPLATE_SHARE_MS ?? '1000', 10) || 0);
+
+    // Miners with different addresses ask within BATCH_WINDOW_MS of each other (a new block makes
+    // all of them ask at once): their templates come from one `getattestationbatch` call. The
+    // node builds the template once and one coinbase with its attestation per address. With full
+    // post-quantum blocks one `getblocktemplate` answer is about 7.7 MB, so one call per miner
+    // and block would load the node and this process N times. 0 turns the batching off.
+    private readonly batchWindowMs: number = Math.max(0, parseInt(process.env.BATCH_WINDOW_MS ?? '20', 10) || 0);
+    private queue = new Map<string, { resolve: (t: IBlockTemplate) => void; reject: (e: unknown) => void }[]>();
+    private queueTimer: NodeJS.Timeout | undefined;
+    private flushing = false;
+    private batchRetryAt = 0;
+
+    // The decoded transactions and the Merkle data of a template are the same for every address of one
+    // batch (the coinbase is a placeholder here), so they are computed once per `transactions` array.
+    private decoded = new WeakMap<object, DecodedParts>();
 
     constructor(
         private readonly bitcoinRpcService: BitcoinRpcService
     ) {
+        // A new tip makes every cached template stale. This subscription is made before
+        // those of the miners, so the cache is empty when they refresh.
+        this.bitcoinRpcService.newBlock$?.subscribe(() => {
+            this.sharedTemplates = {};
+        });
     }
 
-    // Elektron Net: build a fresh job template for a specific miner payout address.
-    // The node-side UTXO attestation hash is bound to the coinbase output the node
-    // assumed at template time, so every miner needs its own `getblocktemplate`
-    // call with their `coinbaseaddress`. Shared templates can never be used.
+    // Elektron Net: build a job template for a miner payout address. The node-side UTXO
+    // attestation hash is bound to the coinbase the node assumed at template time, so the
+    // template needs the `coinbaseaddress` of the coinbase that is submitted.
     public async buildTemplateFor(coinbaseAddress: string): Promise<IJobTemplate> {
-        const blockTemplate = await this.bitcoinRpcService.getBlockTemplate(coinbaseAddress);
+        const now = Date.now();
+        const hit = this.sharedTemplates[coinbaseAddress];
+        if (hit && now - hit.fetchedAt < this.shareMs) {
+            return hit.promise;
+        }
+        const promise = this.fetchTemplateFor(coinbaseAddress);
+        this.sharedTemplates[coinbaseAddress] = { fetchedAt: now, promise };
+        try {
+            return await promise;
+        } catch (e) {
+            if (this.sharedTemplates[coinbaseAddress]?.promise === promise) {
+                delete this.sharedTemplates[coinbaseAddress];
+            }
+            throw e;
+        }
+    }
+
+    private requestTemplate(address: string): Promise<IBlockTemplate> {
+        if (this.batchWindowMs === 0 || Date.now() < this.batchRetryAt) {
+            return this.bitcoinRpcService.getBlockTemplate(address);
+        }
+        return new Promise((resolve, reject) => {
+            const waiters = this.queue.get(address) ?? [];
+            waiters.push({ resolve, reject });
+            this.queue.set(address, waiters);
+            this.scheduleFlush(this.batchWindowMs);
+        });
+    }
+
+    // One batch call at a time: the node serves at most two and refuses further ones, and the miners that
+    // ask while a call is running are served together by the next one (the batching happens by itself).
+    private scheduleFlush(delayMs: number) {
+        if (this.flushing || this.queueTimer || this.queue.size === 0) {
+            return;
+        }
+        this.queueTimer = setTimeout(() => this.flushQueue(), delayMs);
+    }
+
+    private async flushQueue() {
+        const batch = this.queue;
+        this.queue = new Map();
+        this.queueTimer = undefined;
+        this.flushing = true;
+        const addresses = [...batch.keys()];
+        try {
+            const templates = await this.bitcoinRpcService.getBatchTemplates(addresses);
+            for (const [address, waiters] of batch) {
+                const template = templates[address];
+                waiters.forEach(w => template ? w.resolve(template) : w.reject(new Error(`no template for ${address}`)));
+            }
+        } catch (e) {
+            if (e instanceof BatchBusyError) {
+                // Another consumer of the node holds the batch slots: ask again shortly.
+                for (const [address, waiters] of batch) {
+                    const queued = this.queue.get(address) ?? [];
+                    this.queue.set(address, [...waiters, ...queued]);
+                }
+                this.flushing = false;
+                this.scheduleFlush(50);
+                return;
+            }
+            if (e instanceof BatchUnavailableError) {
+                // An older node or one that is still syncing: ask one by one for a while.
+                this.batchRetryAt = Date.now() + 60_000;
+                console.warn(`getattestationbatch is not available (${e.message}); using one getblocktemplate per address for 60 s`);
+                for (const [address, waiters] of batch) {
+                    this.bitcoinRpcService.getBlockTemplate(address).then(
+                        t => waiters.forEach(w => w.resolve(t)),
+                        err => waiters.forEach(w => w.reject(err)));
+                }
+            } else {
+                for (const waiters of batch.values()) {
+                    waiters.forEach(w => w.reject(e));
+                }
+            }
+        }
+        this.flushing = false;
+        this.scheduleFlush(0);
+    }
+
+    private decodedParts(blockTemplate: IBlockTemplate): DecodedParts {
+        const known = this.decoded.get(blockTemplate.transactions);
+        if (known) {
+            return known;
+        }
+        const transactions = blockTemplate.transactions.map(t => bitcoinjs.Transaction.fromHex(t.data));
+
+        // Placeholder coinbase so the Merkle branch computation has the right shape;
+        // the real coinbase is built per-job in MiningJob.
+        const tempCoinbaseTx = new bitcoinjs.Transaction();
+        tempCoinbaseTx.version = 2;
+        tempCoinbaseTx.addInput(Buffer.alloc(32, 0), 0xffffffff, 0xffffffff);
+        tempCoinbaseTx.ins[0].witness = [Buffer.alloc(32, 0)];
+        transactions.unshift(tempCoinbaseTx);
+
+        const transactionBuffers = transactions.map(tx => tx.getHash(false));
+
+        const merkleTree = merkle(transactionBuffers, bitcoinjs.crypto.hash256);
+        const merkleBranches: Buffer[] = merkleProof(merkleTree, transactionBuffers[0]).filter(h => h != null);
+        const merkleRoot = merkleBranches.pop();
+        const parts: DecodedParts = {
+            transactions,
+            merkleRoot,
+            merkle_branch: merkleBranches.slice(1, merkleBranches.length).map(b => b.toString('hex')),
+            witnessCommit: bitcoinjs.Block.calculateMerkleRoot(transactions, true),
+        };
+        this.decoded.set(blockTemplate.transactions, parts);
+        return parts;
+    }
+
+    private async fetchTemplateFor(coinbaseAddress: string): Promise<IJobTemplate> {
+        const blockTemplate = await this.requestTemplate(coinbaseAddress);
 
         const currentTime = Math.floor(new Date().getTime() / 1000);
         const timestamp = blockTemplate.mintime > currentTime ? blockTemplate.mintime : currentTime;
@@ -67,30 +211,17 @@ export class StratumV1JobsService {
             ? Buffer.from(blockTemplate.coinbase_script_sig_prefix, 'hex')
             : undefined;
 
+        const parts = this.decodedParts(blockTemplate);
         const block = new bitcoinjs.Block();
-        const transactions = blockTemplate.transactions.map(t => bitcoinjs.Transaction.fromHex(t.data));
-
-        // Placeholder coinbase so the Merkle branch computation has the right shape;
-        // the real coinbase is built per-job in MiningJob.
-        const tempCoinbaseTx = new bitcoinjs.Transaction();
-        tempCoinbaseTx.version = 2;
-        tempCoinbaseTx.addInput(Buffer.alloc(32, 0), 0xffffffff, 0xffffffff);
-        tempCoinbaseTx.ins[0].witness = [Buffer.alloc(32, 0)];
-        transactions.unshift(tempCoinbaseTx);
-
-        const transactionBuffers = transactions.map(tx => tx.getHash(false));
-
-        const merkleTree = merkle(transactionBuffers, bitcoinjs.crypto.hash256);
-        const merkleBranches: Buffer[] = merkleProof(merkleTree, transactionBuffers[0]).filter(h => h != null);
-        block.merkleRoot = merkleBranches.pop();
-        const merkle_branch = merkleBranches.slice(1, merkleBranches.length).map(b => b.toString('hex'));
+        block.merkleRoot = parts.merkleRoot;
+        const merkle_branch = parts.merkle_branch;
 
         block.prevHash = this.convertToLittleEndian(blockTemplate.previousblockhash);
         block.version = blockTemplate.version;
         block.bits = parseInt(blockTemplate.bits, 16);
         block.timestamp = timestamp;
-        block.transactions = transactions;
-        block.witnessCommit = bitcoinjs.Block.calculateMerkleRoot(transactions, true);
+        block.transactions = parts.transactions;
+        block.witnessCommit = parts.witnessCommit;
 
         const id = this.getNextTemplateId();
         this.latestJobTemplateId++;
@@ -110,8 +241,12 @@ export class StratumV1JobsService {
             }
         };
 
-        if (clearJobs) {
+        if (blockTemplate.height !== this.latestTemplateHeight) {
             // A new tip means every active job is stale (different prev hash / attestation).
+            // Only the first template of a new height does this: with one template per payout
+            // address, the template of every further address of the same height must not
+            // remove the jobs and templates the miners of the other addresses already hold.
+            this.latestTemplateHeight = blockTemplate.height;
             this.blocks = {};
             this.jobs = {};
         } else {
