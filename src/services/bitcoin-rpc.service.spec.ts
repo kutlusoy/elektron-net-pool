@@ -1,7 +1,7 @@
 import { ConfigService } from '@nestjs/config';
 import * as bitcoinjs from 'bitcoinjs-lib';
 
-import { BatchUnavailableError, BitcoinRpcService, IBatchTemplate, templateFromBatch } from './bitcoin-rpc.service';
+import { BatchBusyError, BatchUnavailableError, BitcoinRpcService, IBatchTemplate, templateFromBatch } from './bitcoin-rpc.service';
 import { elektronRegtest } from '../utils/elektron-network';
 
 const script = (n: number) => Buffer.concat([Buffer.from([0x00, 0x14]), Buffer.alloc(20, n)]);
@@ -61,6 +61,14 @@ describe('BitcoinRpcService batch templates', () => {
             const post = jest.fn().mockResolvedValue({ data: { result: null, error } });
             await expect(service(post).getBatchTemplates([address(1)])).rejects.toBeInstanceOf(BatchUnavailableError);
         }
+    });
+
+    it('reads the JSON-RPC error behind an HTTP 500 and tells a busy node from an unavailable batch call', async () => {
+        const busy = jest.fn().mockRejectedValue({ message: 'Request failed with status code 500', response: { status: 500, data: { result: null, error: { code: -1, message: 'getattestationbatch is busy, try again' } } } });
+        await expect(service(busy).getBatchTemplates([address(1)])).rejects.toBeInstanceOf(BatchBusyError);
+
+        const other = jest.fn().mockRejectedValue({ message: 'Request failed with status code 500', response: { status: 500, data: { result: null, error: { code: -8, message: 'candidates must hold 1 to 4096 entries' } } } });
+        await expect(service(other).getBatchTemplates([address(1)])).rejects.toEqual({ code: -8, message: 'candidates must hold 1 to 4096 entries' });
     });
 
     it('does not mix up the number of answers', async () => {

@@ -3,7 +3,7 @@ import { BehaviorSubject } from 'rxjs';
 import { MockRecording1 } from '../../test/models/MockRecording1';
 import { IBlockTemplate } from '../models/bitcoin-rpc/IBlockTemplate';
 import { IMiningInfo } from '../models/bitcoin-rpc/IMiningInfo';
-import { BatchUnavailableError } from './bitcoin-rpc.service';
+import { BatchBusyError, BatchUnavailableError } from './bitcoin-rpc.service';
 import { StratumV1JobsService } from './stratum-v1-jobs.service';
 
 const addr = (n: number) => `rbe1q${String(n).padStart(8, '0')}`;
@@ -185,6 +185,44 @@ describe('StratumV1JobsService', () => {
             await service.buildTemplateFor(addr(4));
             expect(rpc.getBatchTemplates).toHaveBeenCalledTimes(1);
             expect(rpc.getBlockTemplate).toHaveBeenCalledTimes(4);
+        });
+
+        it('runs one batch call at a time and serves the miners that ask meanwhile together', async () => {
+            const service = create({ BATCH_WINDOW_MS: '20' });
+            let running = 0;
+            let most = 0;
+            rpc.getBatchTemplates.mockImplementation(async (addresses: string[]) => {
+                running++;
+                most = Math.max(most, running);
+                await new Promise(r => setTimeout(r, 80));
+                running--;
+                const shared = MockRecording1.BLOCK_TEMPLATE.transactions.map(t => ({ ...t }));
+                return Object.fromEntries(addresses.map(a => [a, templateAt(height, shared)]));
+            });
+
+            // miners connect over 200 ms, as after a restart of the pool
+            const results: Promise<unknown>[] = [];
+            for (let n = 0; n < 40; n++) {
+                results.push(service.buildTemplateFor(addr(n)));
+                await new Promise(r => setTimeout(r, 5));
+            }
+            await Promise.all(results);
+
+            expect(most).toBe(1);
+            expect(rpc.getBatchTemplates.mock.calls.length).toBeLessThan(8);
+            expect(rpc.getBatchTemplates.mock.calls.flatMap(c => c[0])).toHaveLength(40);
+        });
+
+        it('asks again shortly when the node has no free batch slot', async () => {
+            const service = create({ BATCH_WINDOW_MS: '20' });
+            const answer = rpc.getBatchTemplates.getMockImplementation();
+            rpc.getBatchTemplates.mockRejectedValueOnce(new BatchBusyError('getattestationbatch is busy, try again'));
+
+            const templates = await Promise.all([addr(1), addr(2)].map(a => service.buildTemplateFor(a)));
+
+            expect(templates).toHaveLength(2);
+            expect(rpc.getBatchTemplates).toHaveBeenCalledTimes(2);
+            expect(rpc.getBlockTemplate).not.toHaveBeenCalled();
         });
 
         it('passes on any other error to every miner that waits', async () => {

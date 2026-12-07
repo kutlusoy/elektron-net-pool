@@ -32,6 +32,10 @@ export interface IBatchTemplate {
 export class BatchUnavailableError extends Error {
 }
 
+// The node serves at most two batch calls at a time and refuses a third at once.
+export class BatchBusyError extends Error {
+}
+
 // The template of one candidate in the shape of a getblocktemplate answer with `coinbaseaddress`:
 // [0] is the attestation output, [1] the witness commitment, in this order.
 export function templateFromBatch(batch: IBatchTemplate, candidate: IBatchTemplate['candidates'][number]): IBlockTemplate {
@@ -208,7 +212,10 @@ export class BitcoinRpcService implements OnModuleInit {
                 batch = await this.callRpc<IBatchTemplate>('getattestationbatch', [{ candidates: accounts.map(a => ({ outputs: [{ scriptPubKey: a.script }] })) }]);
             } catch (e) {
                 const message = String(e?.message ?? e);
-                if (e?.code === -32601 || /unsupported-height|still syncing|busy/i.test(message)) {
+                if (/is busy/i.test(message)) {
+                    throw new BatchBusyError(message);
+                }
+                if (e?.code === -32601 || /unsupported-height|still syncing/i.test(message)) {
                     throw new BatchUnavailableError(message);
                 }
                 throw e;
@@ -269,12 +276,22 @@ export class BitcoinRpcService implements OnModuleInit {
     }
 
     private async callRpc<T>(method: string, params: unknown[] = []): Promise<T> {
-        const response = await this.client.post('', {
-            jsonrpc: '1.0',
-            id: ++this.rpcRequestId,
-            method,
-            params
-        });
+        let response;
+        try {
+            response = await this.client.post('', {
+                jsonrpc: '1.0',
+                id: ++this.rpcRequestId,
+                method,
+                params
+            });
+        } catch (e) {
+            // The node answers an RPC error with HTTP 500; axios throws on that and hides the JSON-RPC
+            // error (code and message) that callers such as the batch template call depend on.
+            if (e?.response?.data?.error != null) {
+                throw e.response.data.error;
+            }
+            throw e;
+        }
 
         if (response.data.error != null) {
             throw response.data.error;

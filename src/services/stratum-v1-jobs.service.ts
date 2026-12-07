@@ -5,7 +5,7 @@ import * as merkleProof from 'merkle-lib/proof';
 
 import { MiningJob } from '../models/MiningJob';
 import { IBlockTemplate } from '../models/bitcoin-rpc/IBlockTemplate';
-import { BatchUnavailableError, BitcoinRpcService } from './bitcoin-rpc.service';
+import { BatchBusyError, BatchUnavailableError, BitcoinRpcService } from './bitcoin-rpc.service';
 
 export interface IJobTemplate {
 
@@ -62,6 +62,7 @@ export class StratumV1JobsService {
     private readonly batchWindowMs: number = Math.max(0, parseInt(process.env.BATCH_WINDOW_MS ?? '20', 10) || 0);
     private queue = new Map<string, { resolve: (t: IBlockTemplate) => void; reject: (e: unknown) => void }[]>();
     private queueTimer: NodeJS.Timeout | undefined;
+    private flushing = false;
     private batchRetryAt = 0;
 
     // The decoded transactions and the Merkle data of a template are the same for every address of one
@@ -107,14 +108,24 @@ export class StratumV1JobsService {
             const waiters = this.queue.get(address) ?? [];
             waiters.push({ resolve, reject });
             this.queue.set(address, waiters);
-            this.queueTimer ??= setTimeout(() => this.flushQueue(), this.batchWindowMs);
+            this.scheduleFlush(this.batchWindowMs);
         });
+    }
+
+    // One batch call at a time: the node serves at most two and refuses further ones, and the miners that
+    // ask while a call is running are served together by the next one (the batching happens by itself).
+    private scheduleFlush(delayMs: number) {
+        if (this.flushing || this.queueTimer || this.queue.size === 0) {
+            return;
+        }
+        this.queueTimer = setTimeout(() => this.flushQueue(), delayMs);
     }
 
     private async flushQueue() {
         const batch = this.queue;
         this.queue = new Map();
         this.queueTimer = undefined;
+        this.flushing = true;
         const addresses = [...batch.keys()];
         try {
             const templates = await this.bitcoinRpcService.getBatchTemplates(addresses);
@@ -123,6 +134,16 @@ export class StratumV1JobsService {
                 waiters.forEach(w => template ? w.resolve(template) : w.reject(new Error(`no template for ${address}`)));
             }
         } catch (e) {
+            if (e instanceof BatchBusyError) {
+                // Another consumer of the node holds the batch slots: ask again shortly.
+                for (const [address, waiters] of batch) {
+                    const queued = this.queue.get(address) ?? [];
+                    this.queue.set(address, [...waiters, ...queued]);
+                }
+                this.flushing = false;
+                this.scheduleFlush(50);
+                return;
+            }
             if (e instanceof BatchUnavailableError) {
                 // An older node or one that is still syncing: ask one by one for a while.
                 this.batchRetryAt = Date.now() + 60_000;
@@ -132,12 +153,14 @@ export class StratumV1JobsService {
                         t => waiters.forEach(w => w.resolve(t)),
                         err => waiters.forEach(w => w.reject(err)));
                 }
-                return;
-            }
-            for (const waiters of batch.values()) {
-                waiters.forEach(w => w.reject(e));
+            } else {
+                for (const waiters of batch.values()) {
+                    waiters.forEach(w => w.reject(e));
+                }
             }
         }
+        this.flushing = false;
+        this.scheduleFlush(0);
     }
 
     private decodedParts(blockTemplate: IBlockTemplate): DecodedParts {
