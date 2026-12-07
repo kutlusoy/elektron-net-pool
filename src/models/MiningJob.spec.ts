@@ -44,6 +44,7 @@ describe('MiningJob (miner.py-style header-only)', () => {
             };
             jest.spyOn(console, 'log').mockImplementation(() => undefined);
 
+            process.env.BATCH_WINDOW_MS = "0"; // the mock answers single getblocktemplate calls only
             const jobsService = new StratumV1JobsService(bitcoinRpcService as any);
             jobTemplate = await jobsService.buildTemplateFor('tb1qumezefzdeqqwn5zfvgdrhxjzc5ylr39uhuxcz4');
             job = new MiningJob(

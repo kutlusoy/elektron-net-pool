@@ -48,3 +48,17 @@ export const elektronRegtest: bitcoinjs.networks.Network = {
     scriptHash: 0xc4,
     wif: 0xef,
 };
+
+// The network of a NETWORK setting ("mainnet", "testnet", "regtest", or an upstream Bitcoin
+// network for tests against a Bitcoin Core node).
+export function elektronNetworkByName(name: string): bitcoinjs.networks.Network {
+    switch (name) {
+        case 'mainnet': return elektronMainnet;
+        case 'testnet': return elektronTestnet;
+        case 'regtest': return elektronRegtest;
+        case 'bitcoin-mainnet': return bitcoinjs.networks.bitcoin;
+        case 'bitcoin-testnet': return bitcoinjs.networks.testnet;
+        case 'bitcoin-regtest': return bitcoinjs.networks.regtest;
+        default: throw new Error('Invalid network configuration');
+    }
+}

@@ -3,11 +3,55 @@ import { ConfigService } from '@nestjs/config';
 import axios, { AxiosInstance } from 'axios';
 import * as fs from 'node:fs';
 import { BehaviorSubject, filter, shareReplay } from 'rxjs';
+import * as bitcoinjs from 'bitcoinjs-lib';
 import * as zmq from 'zeromq';
 
 import { RpcBlockService } from '../ORM/rpc-block/rpc-block.service';
 import { IBlockTemplate } from '../models/bitcoin-rpc/IBlockTemplate';
 import { IMiningInfo } from '../models/bitcoin-rpc/IMiningInfo';
+import { elektronNetworkByName } from '../utils/elektron-network';
+
+const BATCH_CHUNK = 500;
+
+// Response of the node RPC `getattestationbatch` (doc-elektron/guideline-attestation-batch-rpc.md in elektron-net).
+export interface IBatchTemplate {
+    tip: string;
+    height: number;
+    version: number;
+    bits: string;
+    target: string;
+    curtime: number;
+    mintime: number;
+    coinbasevalue: number;
+    coinbase_script_sig_prefix: string;
+    witness_commitment_script: string;
+    transactions: IBlockTemplate['transactions'];
+    candidates: { attestation_script: string; coinbase_txid: string; coinbase_hex: string }[];
+}
+
+export class BatchUnavailableError extends Error {
+}
+
+// The template of one candidate in the shape of a getblocktemplate answer with `coinbaseaddress`:
+// [0] is the attestation output, [1] the witness commitment, in this order.
+export function templateFromBatch(batch: IBatchTemplate, candidate: IBatchTemplate['candidates'][number]): IBlockTemplate {
+    return {
+        version: batch.version,
+        previousblockhash: batch.tip,
+        transactions: batch.transactions,
+        coinbasevalue: batch.coinbasevalue,
+        target: batch.target,
+        mintime: batch.mintime,
+        curtime: batch.curtime,
+        bits: batch.bits,
+        height: batch.height,
+        coinbase_script_sig_prefix: batch.coinbase_script_sig_prefix,
+        coinbase_required_outputs: [
+            { value: 0, scriptPubKey: candidate.attestation_script },
+            { value: 0, scriptPubKey: batch.witness_commitment_script },
+        ],
+    } as IBlockTemplate;
+}
 
 @Injectable()
 export class BitcoinRpcService implements OnModuleInit {
@@ -82,7 +126,11 @@ export class BitcoinRpcService implements OnModuleInit {
             await this.pollMiningInfo();
 
         } else {
-            setInterval(this.pollMiningInfo.bind(this), 500);
+            // Without ZMQ a new block is noticed by polling; the interval is the average
+            // delay of half of it before miners get the new job (stale work in between).
+            const configured = parseInt(this.configService.get<string>('BLOCK_POLL_INTERVAL_MS'), 10);
+            const pollMs = Number.isFinite(configured) ? Math.max(50, configured) : 500;
+            setInterval(this.pollMiningInfo.bind(this), pollMs);
         }
     }
 
@@ -131,6 +179,48 @@ export class BitcoinRpcService implements OnModuleInit {
             throw new Error('Error getblocktemplate');
         }
         return result;
+    }
+
+    // Elektron Net: templates for many payout addresses from one `getattestationbatch` call
+    // (500 addresses per call). The node builds one template and one coinbase variant per
+    // address; every returned template shares the same `transactions` array, so a pool with many
+    // solo miners holds and decodes the transactions of a block once, not once per miner.
+    // Throws BatchUnavailableError when the node cannot serve the call (older node, node still
+    // syncing); the caller then asks for the templates one by one.
+    public async getBatchTemplates(addresses: string[]): Promise<{ [address: string]: IBlockTemplate }> {
+        const network = elektronNetworkByName(this.configService.get<string>('NETWORK'));
+        const out: { [address: string]: IBlockTemplate } = {};
+        for (let i = 0; i < addresses.length; i += BATCH_CHUNK) {
+            const chunk = addresses.slice(i, i + BATCH_CHUNK);
+            const accounts: { address: string; script: string }[] = [];
+            for (const address of chunk) {
+                try {
+                    accounts.push({ address, script: bitcoinjs.address.toOutputScript(address, network).toString('hex') });
+                } catch (e) {
+                    console.warn(`Invalid payout address ${address}: ${e?.message ?? e}`);
+                }
+            }
+            if (accounts.length === 0) {
+                continue;
+            }
+            let batch: IBatchTemplate;
+            try {
+                batch = await this.callRpc<IBatchTemplate>('getattestationbatch', [{ candidates: accounts.map(a => ({ outputs: [{ scriptPubKey: a.script }] })) }]);
+            } catch (e) {
+                const message = String(e?.message ?? e);
+                if (e?.code === -32601 || /unsupported-height|still syncing|busy/i.test(message)) {
+                    throw new BatchUnavailableError(message);
+                }
+                throw e;
+            }
+            if (batch?.candidates?.length !== accounts.length) {
+                throw new Error(`getattestationbatch returned ${batch?.candidates?.length} candidates for ${accounts.length} addresses`);
+            }
+            accounts.forEach((a, n) => {
+                out[a.address] = templateFromBatch(batch, batch.candidates[n]);
+            });
+        }
+        return out;
     }
 
     private async loadBlockTemplate(coinbaseAddress: string) {

@@ -553,7 +553,12 @@ export class StratumV1Client {
         if (!this.clientAuthorization?.address) {
             return;
         }
-        const jobTemplate = await this.stratumV1JobsService.buildTemplateFor(this.clientAuthorization.address);
+        let jobTemplate = await this.stratumV1JobsService.buildTemplateFor(this.clientAuthorization.address);
+        // The template can be shared with other miners of this address; whether this miner has to drop
+        // its jobs depends on the height it worked on, not on who fetched the template.
+        if (!jobTemplate.blockData.clearJobs && this.currentJobTemplate?.blockData.height !== jobTemplate.blockData.height) {
+            jobTemplate = { ...jobTemplate, blockData: { ...jobTemplate.blockData, clearJobs: true } };
+        }
         // Cache the raw (un-rotated) template for the cheap local work
         // refreshes below; sendNewMiningJob computes its own rotated version
         // on top of it each time, so this stays the template's true base.
