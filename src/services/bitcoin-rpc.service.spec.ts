@@ -82,3 +82,40 @@ describe('BitcoinRpcService batch templates', () => {
         expect(t.coinbasevalue).toBe(500000000);
     });
 });
+
+describe('BitcoinRpcService single templates', () => {
+    const answer = { data: { result: { height: 1, transactions: [] }, error: null } };
+
+    it('keeps at most TEMPLATE_RPC_CONCURRENCY calls in flight', async () => {
+        let inFlight = 0;
+        let peak = 0;
+        const post = jest.fn().mockImplementation(async () => {
+            inFlight++;
+            peak = Math.max(peak, inFlight);
+            await new Promise(resolve => setTimeout(resolve, 5));
+            inFlight--;
+            return answer;
+        });
+        const svc = service(post);
+        await Promise.all(Array.from({ length: 40 }, (_, n) => svc.getBlockTemplate(address(n + 1))));
+        expect(post).toHaveBeenCalledTimes(40);
+        expect(peak).toBeLessThanOrEqual(8);
+        expect(peak).toBeGreaterThan(1);
+    });
+
+    it('asks again when the node refuses the call with HTTP 503', async () => {
+        const post = jest.fn()
+            .mockRejectedValueOnce(new Error('Request failed with status code 503'))
+            .mockRejectedValueOnce(new Error('Request failed with status code 503'))
+            .mockResolvedValue(answer);
+        const template = await service(post).getBlockTemplate(address(1));
+        expect(template.height).toBe(1);
+        expect(post).toHaveBeenCalledTimes(3);
+    });
+
+    it('gives up on other errors at once', async () => {
+        const post = jest.fn().mockRejectedValue(new Error('connect ECONNREFUSED'));
+        await expect(service(post).getBlockTemplate(address(1))).rejects.toThrow('Error getblocktemplate');
+        expect(post).toHaveBeenCalledTimes(1);
+    });
+});

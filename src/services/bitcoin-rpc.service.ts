@@ -177,12 +177,51 @@ export class BitcoinRpcService implements OnModuleInit {
         }
         let result: IBlockTemplate;
         try {
-            result = await this.loadBlockTemplate(coinbaseAddress);
+            result = await this.limitedTemplateCall(() => this.loadBlockTemplateRetrying(coinbaseAddress));
         } catch (e) {
             console.error('Error getblocktemplate:', e.message);
             throw new Error('Error getblocktemplate');
         }
         return result;
+    }
+
+    // The node serves a few RPC calls at a time (-rpcthreads) and queues a few more (-rpcworkqueue); the
+    // rest is refused with HTTP 503. Hundreds of miners asking at once would be refused, so the pool
+    // keeps at most TEMPLATE_RPC_CONCURRENCY calls in flight and asks again when the node still says 503.
+    private templateInFlight = 0;
+    private templateWaiting: (() => void)[] = [];
+    private readonly templateConcurrency = Math.max(1, parseInt(process.env.TEMPLATE_RPC_CONCURRENCY ?? '8', 10) || 8);
+
+    private async limitedTemplateCall<T>(call: () => Promise<T>): Promise<T> {
+        if (this.templateInFlight >= this.templateConcurrency) {
+            await new Promise<void>(resolve => this.templateWaiting.push(resolve));
+        } else {
+            this.templateInFlight++;
+        }
+        try {
+            return await call();
+        } finally {
+            const next = this.templateWaiting.shift();
+            if (next) {
+                next(); // the slot passes on to the next waiting call
+            } else {
+                this.templateInFlight--;
+            }
+        }
+    }
+
+    private async loadBlockTemplateRetrying(coinbaseAddress: string): Promise<IBlockTemplate> {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                return await this.loadBlockTemplate(coinbaseAddress);
+            } catch (e) {
+                const refused = /status code 503|work queue depth/i.test(String(e?.message ?? e));
+                if (!refused || attempt >= 8) {
+                    throw e;
+                }
+                await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)));
+            }
+        }
     }
 
     // Elektron Net: templates for many payout addresses from one `getattestationbatch` call
