@@ -8,6 +8,7 @@ describe('Elektron Net networks', () => {
     it.each([
         ['mainnet', 'be', elektronMainnet],
         ['testnet', 'tbe', elektronTestnet],
+        ['testnet4', 'tbe', elektronTestnet],
         ['regtest', 'rbe', elektronRegtest],
     ])('%s uses the HRP %s', (_name, hrp, network) => {
         const address = bitcoinjs.address.toBech32(program, 0, hrp);

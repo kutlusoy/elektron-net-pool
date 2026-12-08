@@ -635,7 +635,7 @@ export class StratumV1Client {
 
         if (networkConfig === 'mainnet') {
             network = elektronMainnet;
-        } else if (networkConfig === 'testnet') {
+        } else if (networkConfig === 'testnet' || networkConfig === 'testnet4') {
             network = elektronTestnet;
         } else if (networkConfig === 'regtest') {
             network = elektronRegtest;

@@ -447,9 +447,9 @@ The `ELEKTRON_RPC_*` env vars are preferred; the legacy `BITCOIN_RPC_*` names
 still work as a fallback to ease migration. See `.env.example` for the full
 list.
 
-The `NETWORK` setting defaults to `mainnet` (Elektron mainnet, HRP `be`). `testnet`
-(Testnet and Testnet4, HRP `tbe`) and `regtest` (HRP `rbe`) use the HRPs of the node's
-test networks. For
+The `NETWORK` setting defaults to `mainnet` (Elektron mainnet, HRP `be`). `testnet4`
+(Testnet4, HRP `tbe`, the recommended test network), `testnet` (the older Testnet, same HRP `tbe`) and `regtest` (HRP `rbe`) use the HRPs of the node's
+test networks; the chain itself is chosen by the node (`-testnet4`). For
 testing against an upstream Bitcoin Core node, set `NETWORK=bitcoin-mainnet`,
 `bitcoin-testnet` or `bitcoin-regtest`.
 
